@@ -538,6 +538,12 @@ public class BrokerConfig extends BrokerIdentity {
      */
     private String configBlackList = "configBlackList;brokerConfigPath";
 
+    /**
+     * If true, updating configs by command only rewrites the updated keys in the broker config file,
+     * keeping comments, order and other keys untouched, instead of overwriting it with all configs.
+     */
+    private boolean persistConfigIncrementally = false;
+
     // if false, will still rewrite ck after max times 17
     private boolean skipWhenCKRePutReachMaxTimes = false;
 
@@ -616,6 +622,14 @@ public class BrokerConfig extends BrokerIdentity {
 
     public void setConfigBlackList(String configBlackList) {
         this.configBlackList = configBlackList;
+    }
+
+    public boolean isPersistConfigIncrementally() {
+        return persistConfigIncrementally;
+    }
+
+    public void setPersistConfigIncrementally(boolean persistConfigIncrementally) {
+        this.persistConfigIncrementally = persistConfigIncrementally;
     }
 
     public long getMaxPopPollingSize() {

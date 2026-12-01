@@ -20,12 +20,19 @@ package org.apache.rocketmq.remoting;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Properties;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.BooleanSupplier;
 import org.apache.rocketmq.common.MixAll;
 import org.apache.rocketmq.logging.org.slf4j.Logger;
 import org.apache.rocketmq.remoting.protocol.DataVersion;
@@ -41,6 +48,7 @@ public class Configuration {
     private Field storePathField;
     private DataVersion dataVersion = new DataVersion();
     private ReadWriteLock readWriteLock = new ReentrantReadWriteLock();
+    private volatile BooleanSupplier incrementalPersist = () -> false;
     /**
      * All properties include configs in object and extend properties.
      */
@@ -153,15 +161,7 @@ public class Configuration {
             readWriteLock.readLock().lockInterruptibly();
 
             try {
-                realStorePath = this.storePath;
-
-                if (this.storePathFromConfig) {
-                    try {
-                        realStorePath = (String) storePathField.get(this.storePathObject);
-                    } catch (IllegalAccessException e) {
-                        log.error("getStorePath error, ", e);
-                    }
-                }
+                realStorePath = getStorePathInternal();
             } finally {
                 readWriteLock.readLock().unlock();
             }
@@ -172,17 +172,40 @@ public class Configuration {
         return realStorePath;
     }
 
+    private String getStorePathInternal() {
+        String realStorePath = this.storePath;
+
+        if (this.storePathFromConfig) {
+            try {
+                realStorePath = (String) storePathField.get(this.storePathObject);
+            } catch (IllegalAccessException e) {
+                log.error("getStorePath error, ", e);
+            }
+        }
+
+        return realStorePath;
+    }
+
     public void setStorePath(final String storePath) {
         this.storePath = storePath;
     }
 
+    /**
+     * When the supplier returns true, {@link #update(Properties)} only rewrites the updated keys in the store file
+     * and keeps everything else (comments, order, other keys) untouched, instead of dumping all configs.
+     */
+    public void setIncrementalPersist(BooleanSupplier incrementalPersist) {
+        this.incrementalPersist = incrementalPersist != null ? incrementalPersist : () -> false;
+    }
+
     public void update(Properties properties) {
+        boolean fullPersist = false;
         try {
             readWriteLock.writeLock().lockInterruptibly();
 
             try {
                 // the property must be exist when update
-                mergeIfExist(properties, this.allConfigs);
+                Map<String, Object> previousValues = mergeIfExist(properties, this.allConfigs);
 
                 for (Object configObject : configObjectList) {
                     // not allConfigs to update...
@@ -190,6 +213,30 @@ public class Configuration {
                 }
 
                 this.dataVersion.nextVersion();
+
+                if (incrementalPersist.getAsBoolean()) {
+                    refreshAllConfigs();
+                    Properties effective = new Properties();
+                    for (Entry<String, Object> entry : previousValues.entrySet()) {
+                        String key = entry.getKey();
+                        Object value = this.allConfigs.get(key);
+                        if (value == null) {
+                            continue;
+                        }
+                        String after = value.toString();
+                        String before = entry.getValue() != null ? entry.getValue().toString() : null;
+                        Object requestedObj = properties.get(key);
+                        String requested = requestedObj != null ? requestedObj.toString().trim() : null;
+                        // Skip keys whose update did not take effect (e.g. invalid type or read-only field)
+                        if (after.equals(before) && !after.equals(requested)) {
+                            continue;
+                        }
+                        effective.setProperty(key, after);
+                    }
+                    persistIncrementallyInternal(effective);
+                } else {
+                    fullPersist = true;
+                }
 
             } finally {
                 readWriteLock.writeLock().unlock();
@@ -199,7 +246,39 @@ public class Configuration {
             return;
         }
 
-        persist();
+        if (fullPersist) {
+            persist();
+        }
+    }
+
+    private void persistIncrementallyInternal(Properties updated) {
+        if (updated.isEmpty()) {
+            return;
+        }
+        String storePathStr = getStorePathInternal();
+        if (storePathStr == null || storePathStr.isEmpty()) {
+            log.warn("persistIncrementally skipped because storePath is empty");
+            return;
+        }
+        try {
+            // ISO-8859-1 maps every byte to one char, so the untouched lines are written back byte by byte
+            // whatever the file encoding is, the same way Properties#load(InputStream) reads the file
+            Path storePath = Paths.get(storePathStr);
+            byte[] original = Files.exists(storePath) ? Files.readAllBytes(storePath) : null;
+            String content = original != null ? new String(original, StandardCharsets.ISO_8859_1) : "";
+            String updatedContent = PropertiesFileUpdater.update(content, updated);
+            if (original != null && updatedContent.equals(content)) {
+                return;
+            }
+            if (original != null) {
+                Files.write(Paths.get(storePath + ".bak"), original);
+            } else if (storePath.getParent() != null) {
+                Files.createDirectories(storePath.getParent());
+            }
+            Files.write(storePath, updatedContent.getBytes(StandardCharsets.ISO_8859_1));
+        } catch (IOException e) {
+            log.error("persistIncrementally error, ", e);
+        }
     }
 
     public void persist() {
@@ -343,7 +422,11 @@ public class Configuration {
         }
     }
 
-    private void mergeIfExist(Properties from, Properties to) {
+    /**
+     * @return map of merged keys to their previous values
+     */
+    private Map<String, Object> mergeIfExist(Properties from, Properties to) {
+        Map<String, Object> previousValues = new LinkedHashMap<>();
         for (Entry<Object, Object> next : from.entrySet()) {
             if (!to.containsKey(next.getKey())) {
                 continue;
@@ -354,7 +437,9 @@ public class Configuration {
                 log.info("Replace, key: {}, value: {} -> {}", next.getKey(), toObj, fromObj);
             }
             to.put(next.getKey(), fromObj);
+            previousValues.put(next.getKey().toString(), toObj);
         }
+        return previousValues;
     }
 
 }
