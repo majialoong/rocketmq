@@ -20,12 +20,16 @@ package org.apache.rocketmq.remoting;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
+import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map.Entry;
 import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.BooleanSupplier;
 import org.apache.rocketmq.common.MixAll;
 import org.apache.rocketmq.logging.org.slf4j.Logger;
 import org.apache.rocketmq.remoting.protocol.DataVersion;
@@ -41,6 +45,7 @@ public class Configuration {
     private Field storePathField;
     private DataVersion dataVersion = new DataVersion();
     private ReadWriteLock readWriteLock = new ReentrantReadWriteLock();
+    private BooleanSupplier incrementalPersistenceSupplier = () -> false;
     /**
      * All properties include configs in object and extend properties.
      */
@@ -176,30 +181,53 @@ public class Configuration {
         this.storePath = storePath;
     }
 
+    public void setIncrementalPersistenceSupplier(BooleanSupplier incrementalPersistenceSupplier) {
+        this.incrementalPersistenceSupplier = incrementalPersistenceSupplier;
+    }
+
     public void update(Properties properties) {
         try {
             readWriteLock.writeLock().lockInterruptibly();
 
             try {
-                // the property must be exist when update
                 mergeIfExist(properties, this.allConfigs);
 
+                Set<String> boundKeys = new HashSet<>();
                 for (Object configObject : configObjectList) {
-                    // not allConfigs to update...
-                    MixAll.properties2Object(properties, configObject);
+                    MixAll.properties2Object(properties, configObject, boundKeys);
                 }
 
                 this.dataVersion.nextVersion();
 
+                // The update itself can change the persistence mode.
+                if (incrementalPersistenceSupplier.getAsBoolean()) {
+                    persistIncrementally(properties, boundKeys);
+                } else {
+                    persist();
+                }
+            } catch (IOException e) {
+                log.error("Failed to persist updated configuration", e);
             } finally {
                 readWriteLock.writeLock().unlock();
             }
         } catch (InterruptedException e) {
             log.error("update lock error, {}", properties);
-            return;
         }
+    }
 
-        persist();
+    private void persistIncrementally(Properties requestedUpdates, Set<String> boundKeys) throws IOException {
+        Properties objectProperties = refreshFromConfigObjects();
+        Properties propertiesToPersist = new Properties();
+        requestedUpdates.forEach((key, value) -> {
+            boolean isExtensionProperty = allConfigs.containsKey(key) && !objectProperties.containsKey(key);
+            if (boundKeys.contains(key) || isExtensionProperty) {
+                propertiesToPersist.put(key, objectProperties.getOrDefault(key, value).toString());
+            }
+        });
+        String path = getStorePath();
+        if (!propertiesToPersist.isEmpty() && path != null) {
+            PropertiesFileUpdater.updateFile(Paths.get(path), propertiesToPersist);
+        }
     }
 
     public void persist() {
@@ -283,7 +311,7 @@ public class Configuration {
             readWriteLock.readLock().lockInterruptibly();
 
             try {
-                refreshAllConfigs();
+                refreshFromConfigObjects();
                 Properties snapshot = new Properties();
                 snapshot.putAll(this.allConfigs);
                 return snapshot;
@@ -298,19 +326,17 @@ public class Configuration {
     }
 
     private String getAllConfigsInternal() {
-        refreshAllConfigs();
+        refreshFromConfigObjects();
         return MixAll.properties2String(this.allConfigs, true);
     }
 
-    private void refreshAllConfigs() {
+    private Properties refreshFromConfigObjects() {
+        Properties objectProperties = new Properties();
         for (Object configObject : this.configObjectList) {
-            Properties properties = MixAll.object2Properties(configObject);
-            if (properties != null) {
-                merge(properties, this.allConfigs);
-            } else {
-                log.warn("refreshAllConfigs object2Properties is null, {}", configObject.getClass());
-            }
+            objectProperties.putAll(MixAll.object2Properties(configObject));
         }
+        merge(objectProperties, this.allConfigs);
+        return objectProperties;
     }
 
     private String getClientConfigsInternal(List<String> clientConigKeys) {

@@ -401,6 +401,13 @@ public class MixAll {
     }
 
     public static void properties2Object(final Properties p, final Object object) {
+        properties2Object(p, object, null);
+    }
+
+    /**
+     * Optionally collect the keys whose setters completed successfully.
+     */
+    public static void properties2Object(final Properties p, final Object object, final Set<String> boundKeys) {
         Method[] methods = object.getClass().getMethods();
         for (Method method : methods) {
             String mn = method.getName();
@@ -433,6 +440,9 @@ public class MixAll {
                                 continue;
                             }
                             method.invoke(object, arg);
+                            if (boundKeys != null) {
+                                boundKeys.add(key);
+                            }
                         }
                     }
                 } catch (Throwable ignored) {

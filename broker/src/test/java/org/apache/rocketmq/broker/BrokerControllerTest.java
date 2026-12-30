@@ -17,13 +17,17 @@
 
 package org.apache.rocketmq.broker;
 
+import io.netty.channel.ChannelHandlerContext;
 import java.io.File;
+import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
+import org.apache.rocketmq.broker.processor.AdminBrokerProcessor;
 import org.apache.rocketmq.common.BrokerConfig;
+import org.apache.rocketmq.common.MixAll;
 import org.apache.rocketmq.common.UtilAll;
 import org.apache.rocketmq.common.future.FutureTaskExt;
 import org.apache.rocketmq.remoting.RPCHook;
@@ -35,6 +39,8 @@ import org.apache.rocketmq.remoting.netty.NettyServerConfig;
 import org.apache.rocketmq.remoting.netty.RequestTask;
 import org.apache.rocketmq.remoting.pipeline.RequestPipeline;
 import org.apache.rocketmq.remoting.protocol.RemotingCommand;
+import org.apache.rocketmq.remoting.protocol.RequestCode;
+import org.apache.rocketmq.remoting.protocol.ResponseCode;
 import org.apache.rocketmq.store.config.MessageStoreConfig;
 import org.apache.rocketmq.auth.config.AuthConfig;
 import org.junit.After;
@@ -43,6 +49,7 @@ import org.junit.Before;
 import org.junit.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
 
 public class BrokerControllerTest {
 
@@ -65,6 +72,45 @@ public class BrokerControllerTest {
         nettyServerConfig = new NettyServerConfig();
         nettyServerConfig.setListenPort(0);
 
+    }
+
+    @Test
+    public void testSwitchConfigPersistenceOnline() throws Exception {
+        String path = new File(messageStoreConfig.getStorePathRootDir(), "broker.conf").getPath();
+        String original = "# Storage\nfileReservedTime = 72\n";
+        MixAll.string2File(original, path);
+        brokerConfig.setBrokerConfigPath(path);
+        assertThat(brokerConfig.isPersistConfigIncrementally()).isFalse();
+        BrokerController controller = new BrokerController(brokerConfig, nettyServerConfig,
+            new NettyClientConfig(), messageStoreConfig);
+        AdminBrokerProcessor processor = new AdminBrokerProcessor(controller);
+
+        updateBrokerConfig(processor, "persistConfigIncrementally=true\nfileReservedTime=96");
+        assertThat(MixAll.file2String(path)).isEqualTo("# Storage\nfileReservedTime = 96\npersistConfigIncrementally=true\n");
+        assertThat(MixAll.file2String(path + ".bak")).isEqualTo(original);
+        assertThat(controller.getConfiguration().getAllConfigsSnapshot()).containsKey("brokerPermission");
+
+        updateBrokerConfig(processor, "haMasterAddress=127.0.0.1:10912\ntimerPrecisionMs=350");
+        String incremental = MixAll.file2String(path);
+        assertThat(incremental).endsWith("haMasterAddress=127.0.0.1:10912\ntimerPrecisionMs=200\n");
+        assertThat(messageStoreConfig.getTimerPrecisionMs()).isEqualTo(200);
+
+        BrokerStartup.SystemConfigFileHelper loader = new BrokerStartup.SystemConfigFileHelper();
+        loader.setFile(path);
+        BrokerConfig reloaded = new BrokerConfig();
+        MixAll.properties2Object(loader.loadConfig(), reloaded);
+        assertThat(reloaded.isPersistConfigIncrementally()).isTrue();
+
+        updateBrokerConfig(processor, "persistConfigIncrementally=false");
+        assertThat(MixAll.file2String(path)).isEqualTo(controller.getConfiguration().getAllConfigsFormatString());
+        assertThat(MixAll.file2String(path + ".bak")).isEqualTo(incremental);
+    }
+
+    private void updateBrokerConfig(AdminBrokerProcessor processor, String changes) throws Exception {
+        RemotingCommand request = RemotingCommand.createRequestCommand(RequestCode.UPDATE_BROKER_CONFIG, null);
+        request.setBody(changes.getBytes(StandardCharsets.UTF_8));
+        RemotingCommand response = processor.processRequest(mock(ChannelHandlerContext.class), request);
+        assertThat(response.getCode()).isEqualTo(ResponseCode.SUCCESS);
     }
 
     @Test

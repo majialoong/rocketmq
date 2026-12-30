@@ -16,15 +16,57 @@
  */
 package org.apache.rocketmq.remoting;
 
+import java.io.File;
 import java.util.Properties;
+import org.apache.rocketmq.common.MixAll;
 import org.apache.rocketmq.logging.org.slf4j.Logger;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotSame;
 import static org.mockito.Mockito.mock;
 
 public class ConfigurationTest {
+    @Rule
+    public TemporaryFolder tempFolder = new TemporaryFolder();
+
+    @Test
+    public void testFullPersistenceByDefault() throws Exception {
+        File file = tempFolder.newFile();
+        MixAll.string2File("# original\nport = 8000\n", file.getPath());
+        Configuration config = new Configuration(mock(Logger.class), file.getPath(), new TestConfig());
+        Properties updates = new Properties();
+        updates.setProperty("port", "9000");
+        config.update(updates);
+
+        assertEquals("customPath=initial\nport=9000\n", MixAll.file2String(file));
+    }
+
+    @Test
+    public void testIncrementalPersistenceOnlyWritesAppliedAndRegisteredKeys() throws Exception {
+        File file = new File(tempFolder.getRoot(), "config/broker.conf");
+        Configuration config = new Configuration(mock(Logger.class), file.getPath(), new TestConfig());
+        config.setIncrementalPersistenceSupplier(() -> true);
+        Properties extension = new Properties();
+        extension.setProperty("pluginKey", "old");
+        config.registerConfig(extension);
+
+        Properties updates = new Properties();
+        updates.setProperty("port", "invalid");
+        updates.setProperty("customPath", "readOnly");
+        updates.setProperty("unknown", "ignored");
+        config.update(updates);
+        assertFalse(file.exists());
+
+        updates.clear();
+        updates.setProperty("port", "8000");
+        updates.setProperty("pluginKey", "new");
+        config.update(updates);
+        assertEquals("pluginKey=new\nport=8000\n", MixAll.file2String(file));
+    }
 
     @Test
     public void testGetAllConfigsSnapshotRefreshesAndCopiesProperties() {
@@ -40,7 +82,12 @@ public class ConfigurationTest {
         assertEquals("C:\\rocketmq\\store", configuration.getAllConfigs().getProperty("customPath"));
     }
 
-    private static class TestConfig {
+    public static class TestConfig {
         private String customPath = "initial";
+        private int port = 8000;
+
+        public void setPort(int port) {
+            this.port = port;
+        }
     }
 }
