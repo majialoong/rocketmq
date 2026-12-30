@@ -51,6 +51,9 @@ public class UpdateBrokerConfigSubCommand implements SubCommand {
         options.addOption(opt);
 
         opt = new Option("a", "updateAllBroker", true, "update all brokers include slave");
+        // Accept legacy arguments but show -a as a flag in help.
+        opt.setOptionalArg(true);
+        opt.setArgName("");
         opt.setRequired(false);
         options.addOption(opt);
 
